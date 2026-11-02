@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.1] - 2026-11-02
+
+### Fixed
+
+- **Search tools returned `Graylog returned no search-type result.` on every query.** The 2.4.0 migration ran `POST /api/views/search` → `POST /api/views/search/{id}/execute`, but that endpoint is documented as *asynchronous*: its response carries `execution.done: false` and an empty `results`, so parsing it never found a search-type result. Searches now call `POST /api/views/search/sync`, which executes and waits for the result in a single request. Affected: `search_logs_absolute`, `search_logs_relative`, `trace_request`, `get_surrounding_logs`, `aggregate_logs`, `analyze_incident`.
+- The synchronous call passes `timeout=55000` and raises the HTTP client timeout for that request, so a long search is not aborted client-side at 30 s while the server is still waiting (server default is 60 s).
+- `serverInfo.version` no longer reports a stale hardcoded `2.2.1`; it is read from `package.json`.
+
 ## [2.4.0] - 2026-06-25
 
 ### Changed

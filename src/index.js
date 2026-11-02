@@ -12,6 +12,7 @@ import {
     ListToolsRequestSchema
 } from "@modelcontextprotocol/sdk/types.js";
 import axios from "axios";
+import { readFileSync } from "node:fs";
 import {
     isValidISO8601,
     validateTimeRange,
@@ -33,6 +34,22 @@ const CONFIG = {
     apiToken: process.env.API_TOKEN,
     timeout: 30000, // 30 seconds
 };
+
+// The synchronous Views endpoint waits server-side up to `timeout` ms
+// (default 60000), so the HTTP client must outlast that wait.
+const SYNC_SEARCH_TIMEOUT_MS = 55000;
+
+// Read the shipped version so serverInfo tracks package.json instead of a
+// hardcoded string (it had drifted: 2.4.0 package reporting 2.2.1).
+const PKG_VERSION = (() => {
+    try {
+        return JSON.parse(
+            readFileSync(new URL("../package.json", import.meta.url), "utf8")
+        ).version;
+    } catch {
+        return "unknown";
+    }
+})();
 
 function validateEnvironment() {
     const required = { BASE_URL: CONFIG.baseUrl, API_TOKEN: CONFIG.apiToken };
@@ -76,16 +93,19 @@ async function graylogRequest(endpoint, params = {}) {
 
 // POST helper for the modern Views Search API. Graylog requires the
 // `X-Requested-By` header on POSTs (CSRF guard); same token auth as GETs.
-async function graylogPost(endpoint, body) {
+// `params`/`timeout` let callers tune a single request (the synchronous search
+// needs a client timeout longer than its server-side wait).
+async function graylogPost(endpoint, body, { params, timeout } = {}) {
     try {
         const response = await axios.post(`${CONFIG.baseUrl}${endpoint}`, body, {
+            params,
             headers: {
                 'Accept': 'application/json',
                 'Content-Type': 'application/json',
                 'X-Requested-By': 'graylog-mcp'
             },
             auth: { username: CONFIG.apiToken, password: 'token' },
-            timeout: CONFIG.timeout
+            timeout: timeout ?? CONFIG.timeout
         });
         return response.data;
     } catch (error) {
@@ -122,18 +142,21 @@ function buildSearchRequest({ query, timerange, limit, streamId, sort }) {
     };
 }
 
-// Run a search via the modern Views Search API (create → execute) and return
-// the universal-compatible shape { total_results, built_query, messages } that
-// the tool handlers + formatMessages already consume. Replaces the deprecated
-// /api/search/universal/{relative,absolute} endpoints, which on Graylog 5.x
-// fail cryptically ("Missing search type result!") on multi-term/OR queries.
+// Run a search via the modern Views Search API and return the
+// universal-compatible shape { total_results, built_query, messages } that the
+// tool handlers + formatMessages already consume.
+//
+// Uses POST /api/views/search/sync ("executes a new search and waits for its
+// result"), which returns the finished results in one call. The
+// create-then-execute pair is NOT equivalent: `/execute` is documented as
+// async and its response carries `execution.done: false` with empty `results`,
+// so parsing it yields "Graylog returned no search-type result" for every
+// query. (Async callers would instead poll /api/views/search/status/{jobId}.)
 async function viewsSearch(opts) {
-    const created = await graylogPost('/api/views/search', buildSearchRequest(opts));
-    const searchId = created && created.id;
-    if (!searchId) {
-        throw new Error('Graylog did not return a search id from /api/views/search');
-    }
-    const exec = await graylogPost(`/api/views/search/${searchId}/execute`, {});
+    const exec = await graylogPost('/api/views/search/sync', buildSearchRequest(opts), {
+        params: { timeout: SYNC_SEARCH_TIMEOUT_MS },
+        timeout: SYNC_SEARCH_TIMEOUT_MS + 5000,
+    });
     return parseViewsResult(exec, opts.query);
 }
 
@@ -174,7 +197,7 @@ function redactArgs(args) {
 
 const server = new Server({
     name: "graylog-mcp",
-    version: "2.2.1",
+    version: PKG_VERSION,
 }, {
     capabilities: {
         tools: {},
